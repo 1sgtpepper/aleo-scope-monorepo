@@ -1473,7 +1473,7 @@ impl<N: Network> Primary<N> {
         self.spawn(async move {
             loop {
                 // Sleep briefly.
-                tokio::time::sleep(PRIMARY_PING_INTERVAL).await;
+                snarkos_utilities::time::sleep(PRIMARY_PING_INTERVAL).await;
 
                 // Retrieve the block locators.
                 let self__ = self_.clone();
@@ -1555,7 +1555,7 @@ impl<N: Network> Primary<N> {
         let self_ = self.clone();
         self.spawn(async move {
             loop {
-                tokio::time::sleep(WORKER_PING_INTERVAL).await;
+                snarkos_utilities::time::sleep(WORKER_PING_INTERVAL).await;
 
                 // Broadcast the worker ping(s).
                 for worker in self_.workers() {
@@ -1632,7 +1632,7 @@ impl<N: Network> Primary<N> {
         let self_ = self.clone();
         self.spawn(async move {
             loop {
-                let round_start = Instant::now();
+                let round_start = snarkos_utilities::time::Instant::now();
                 let current_round = self_.current_round();
 
                 // Inner loop: wait and try to increment while we're still in the same round.
@@ -1643,13 +1643,13 @@ impl<N: Network> Primary<N> {
                     if let Some(remaining_delay) = MAX_BATCH_DELAY.checked_sub(round_start.elapsed())
                         && !remaining_delay.is_zero()
                     {
-                        futures.push(Box::pin(tokio::time::sleep(remaining_delay)));
+                        futures.push(Box::pin(snarkos_utilities::time::sleep(remaining_delay)));
                     }
                     // Always ensure a wakeup no later than MAX_LEADER_CERTIFICATE_DELAY so that
                     // try_advance_to_next_round is called after the leader-certificate timer
                     // expires, even when no further certificates arrive (e.g. an even round where
                     // the elected leader was absent and quorum was reached without their cert).
-                    futures.push(Box::pin(tokio::time::sleep(MAX_LEADER_CERTIFICATE_DELAY)));
+                    futures.push(Box::pin(snarkos_utilities::time::sleep(MAX_LEADER_CERTIFICATE_DELAY)));
                     let _ = futures::future::select_all(futures).await;
 
                     let next_round = current_round.saturating_add(1);
@@ -1891,8 +1891,7 @@ impl<N: Network> Primary<N> {
         // Retrieve the committee lookback for the round.
         let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
         // Create the batch certificate and transmissions.
-        let (certificate, transmissions) =
-            tokio::task::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
+        let (certificate, transmissions) = crate::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
 
         // Convert the transmissions into a HashMap.
         // Note: Do not change the `Proposal` to use a HashMap. The ordering there is necessary for safety.
@@ -2724,7 +2723,7 @@ mod tests {
         store_certificate_chain(&primary, &accounts, round, &mut rng);
 
         // Sleep for a while to ensure the primary is ready to propose the next round.
-        tokio::time::sleep(MIN_BATCH_DELAY).await;
+        snarkos_utilities::time::sleep(MIN_BATCH_DELAY).await;
 
         // Generate a solution and a transaction.
         let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
@@ -2816,7 +2815,7 @@ mod tests {
         }
 
         // Sleep for a while to ensure the primary is ready to propose the next round.
-        tokio::time::sleep(MIN_BATCH_DELAY).await;
+        snarkos_utilities::time::sleep(MIN_BATCH_DELAY).await;
 
         // Advance to the next round.
         assert!(primary.storage.increment_to_next_round(round).is_ok());
@@ -4212,7 +4211,7 @@ mod tests {
         primary.try_increment_to_the_next_round(round + 1).await.unwrap();
         assert_eq!(primary.current_round(), round + 1);
         assert!(signal.has_changed().unwrap());
-        signal.mark_unchanged();
+        drop(signal.borrow_and_update());
 
         // A callback whose target is gone: neither happens, also when fast-forwarding.
         primary.primary_callback.set(Weak::<BFT<CurrentNetwork>>::new()).unwrap();
@@ -4290,7 +4289,82 @@ mod tests {
         });
 
         // The BFT handle is gone. Dropping the runtime drops the tasks that `run` spawned.
+        // The `Runtime` of shuttle's `tokio` has no `Drop`.
+        #[cfg_attr(shuttle, allow(clippy::drop_non_drop))]
         drop(runtime);
         assert!(ledger.upgrade().is_none(), "the ledger is still referenced after the BFT and its tasks were dropped");
+    }
+
+    /// Tests of the primary under the `shuttle` scheduler, which also picks the order in which
+    /// the tasks of a test run; see `snarkos_utilities::locks` for that build and its hazards.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use snarkos_utilities::{shuttle::future::block_on, shuttle_test::check};
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 500;
+
+        /// The signatures of all peers for the batch of the primary arrive at the same time.
+        /// The primary certifies the batch once, and every handler succeeds.
+        #[test]
+        fn signatures_of_all_peers_arrive_together() {
+            let round = 1;
+            let mut rng = TestRng::default();
+            let (accounts, committee) = sample_committee(&mut rng);
+            let author = accounts[0].1.address();
+            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+
+            // Sign once: the batch of the primary, and the signature of each peer for it.
+            let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+            let proposal = create_test_proposal(
+                &accounts[0].1,
+                committee.clone(),
+                round,
+                Default::default(),
+                timestamp,
+                1,
+                &mut rng,
+            );
+            let batch_id = proposal.batch_id();
+            let batch_header = proposal.batch_header().clone();
+            let transmissions = proposal.transmissions().clone();
+            let signatures: Vec<_> = accounts
+                .iter()
+                .skip(1)
+                .map(|(peer_ip, account)| {
+                    (*peer_ip, BatchSignature::new(batch_id, account.sign(&[batch_id], &mut rng).unwrap()))
+                })
+                .collect();
+
+            check(ITERATIONS, move || {
+                block_on(async {
+                    let primary = primary_with_committee(0, &accounts, committee.clone(), height);
+                    map_account_addresses(&primary, &accounts);
+                    let proposal = Proposal::new(committee.clone(), batch_header.clone(), transmissions.clone());
+                    *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal.unwrap()));
+
+                    let handlers: Vec<_> = signatures
+                        .iter()
+                        .cloned()
+                        .map(|(peer_ip, signature)| {
+                            let primary = primary.clone();
+                            tokio::spawn(
+                                async move { primary.process_batch_signature_from_peer(peer_ip, signature).await },
+                            )
+                        })
+                        .collect();
+                    for handler in handlers {
+                        handler.await.unwrap().unwrap();
+                    }
+
+                    let certificates = primary.storage.get_certificates_for_round(round);
+                    assert_eq!(certificates.len(), 1);
+                    assert_eq!((certificates[0].author(), certificates[0].batch_id()), (author, batch_id));
+                    assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::None);
+                });
+            });
+        }
     }
 }
