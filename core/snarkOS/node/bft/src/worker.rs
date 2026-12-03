@@ -572,27 +572,26 @@ impl<N: Network> Worker<N> {
     ) -> Result<(TransmissionID<N>, Transmission<N>)> {
         // Initialize a oneshot channel.
         let (callback_sender, callback_receiver) = oneshot::channel();
-        // Determine how many sent requests are pending.
-        let num_sent_requests = self.pending.num_sent_requests(transmission_id);
-        // Determine if we've already sent a request to the peer.
-        let contains_peer_with_sent_request = self.pending.contains_peer_with_sent_request(transmission_id, peer_ip);
         // Determine the maximum number of redundant requests.
         let num_redundant_requests = max_redundant_requests(self.ledger.clone(), self.storage.current_round())?;
-        // Establish whether the peers who already got the request collectively hold sufficient stake.
-        #[cfg(test)]
-        let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
-        #[cfg(not(test))]
-        let stake_redundancy_reached = || self.pending.request_stake_redundancy_reached(&self.gateway, transmission_id);
-        // Determine if we should send a transmission request to the peer.
-        // Each peer can only receive one request at a time.
-        // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
-        let should_send_request = !contains_peer_with_sent_request
-            && (num_sent_requests < num_redundant_requests || !stake_redundancy_reached()?);
+        // Insert the transmission ID into the pending queue, and determine if we should send a
+        // transmission request to the peer.
+        let mut num_sent_requests = 0;
+        let should_send_request =
+            self.pending.insert_request(transmission_id, peer_ip, callback_sender, |num_sent, sent_peers| {
+                num_sent_requests = num_sent;
+                // Establish whether the peers who already got the request collectively hold sufficient stake.
+                #[cfg(test)]
+                let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
+                #[cfg(not(test))]
+                let stake_redundancy_reached =
+                    || crate::helpers::request_stake_redundancy_reached(&self.gateway, sent_peers);
+                // Each peer can only receive one request at a time.
+                // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
+                Ok(!sent_peers.contains(&peer_ip)
+                    && (num_sent < num_redundant_requests || !stake_redundancy_reached()?))
+            })?;
 
-        // Insert the transmission ID into the pending queue.
-        self.pending.insert(transmission_id, peer_ip, Some((callback_sender, should_send_request)));
-
-        // If the number of requests is less than or equal to the the redundancy factor, send the transmission request to the peer.
         if should_send_request {
             trace!("Requesting transmission {} from peer '{peer_ip}'", self.format_transmission_id(transmission_id));
             // Send the transmission request to the peer.
@@ -1215,7 +1214,10 @@ mod tests {
     #[cfg(shuttle)]
     mod shuttle_tests {
         use super::*;
-        use snarkos_utilities::{shuttle_test::check_async, time::sleep};
+        use snarkos_utilities::{
+            shuttle_test::{assert_occurred, check_async},
+            time::sleep,
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// The number of task orders that each test runs with each scheduler.
@@ -1281,8 +1283,88 @@ mod tests {
             });
 
             // Both orders must occur, or the test does not cover the race.
-            assert!(NUM_FETCHED.load(Ordering::Relaxed) > 0, "the response never came first");
-            assert!(NUM_TIMED_OUT.load(Ordering::Relaxed) > 0, "the timeout never came first");
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the response never came first");
+            assert_occurred(NUM_TIMED_OUT.load(Ordering::Relaxed), "the timeout never came first");
+        }
+
+        /// A second request for a transmission starts at the instant at which the response to the
+        /// first one arrives. The peer answers each request that it gets after one second, so no
+        /// request may time out: the second request gets the response of the first one, or it
+        /// sends a request of its own.
+        #[test]
+        fn request_starts_as_the_response_arrives() {
+            const RESPONSE_DELAY: Duration = Duration::from_secs(1);
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
+
+            check_async(ITERATIONS, || async {
+                let rng = &mut TestRng::default();
+                let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+                let committee_clone = committee.clone();
+                let (request_sender, mut request_receiver) = tokio::sync::mpsc::unbounded_channel();
+                let num_requests = Arc::new(AtomicUsize::new(0));
+                let num_requests_ = num_requests.clone();
+                let mut gateway = MockGateway::default();
+                gateway.expect_send().returning(move |_, _| {
+                    num_requests_.fetch_add(1, Ordering::Relaxed);
+                    request_sender.send(()).unwrap();
+                    Some(oneshot::channel().1)
+                });
+                let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+                mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+                mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+                let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+                let storage =
+                    Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+                let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+
+                let transmission_id = TransmissionID::Solution(
+                    rng.random::<u64>().into(),
+                    rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+                );
+                let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+                // The peer. It waits for requests for ever, so nothing joins it.
+                {
+                    let worker = worker.clone();
+                    drop(tokio::spawn(async move {
+                        while request_receiver.recv().await.is_some() {
+                            sleep(RESPONSE_DELAY).await;
+                            worker.finish_transmission_request(peer_ip, TransmissionResponse {
+                                transmission_id,
+                                transmission: Transmission::Solution(Data::Buffer(Bytes::from(vec![0; 512]))),
+                            });
+                        }
+                    }));
+                }
+
+                let first_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move { worker.send_transmission_request(peer_ip, transmission_id).await })
+                };
+                let second_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move {
+                        sleep(RESPONSE_DELAY).await;
+                        worker.send_transmission_request(peer_ip, transmission_id).await
+                    })
+                };
+
+                first_request.await.unwrap().unwrap();
+                if let Err(error) = second_request.await.unwrap() {
+                    panic!("the second request got no response: {error:#}");
+                }
+                match num_requests.load(Ordering::Relaxed) {
+                    1 => NUM_FETCHED.fetch_add(1, Ordering::Relaxed),
+                    2 => NUM_SENT.fetch_add(1, Ordering::Relaxed),
+                    num_requests => panic!("the worker sent {num_requests} requests"),
+                };
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the second request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
         }
 
         #[test]
