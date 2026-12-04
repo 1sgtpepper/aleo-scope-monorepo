@@ -187,6 +187,11 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Validator<N, C> {
         self.router().is_valid_message_version(message_version)
     }
 
+    /// Returns `true` during a deployment freeze.
+    fn turns_away_deployments(&self) -> bool {
+        self.consensus.deployment_freeze_policy().is_some()
+    }
+
     /// Retrieves the blocks within the block request range, and returns the block response to the peer.
     fn block_request(&self, peer_ip: SocketAddr, message: BlockRequest) -> bool {
         crate::send_block_response(self.router(), &self.ledger, peer_ip, message)
@@ -279,20 +284,22 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Validator<N, C> {
         serialized: UnconfirmedTransaction<N>,
         transaction: Transaction<N>,
     ) -> bool {
-        // Add the unconfirmed transaction to the memory pool.
-        if let Err(error) = self.consensus.add_unconfirmed_transaction(transaction).await {
+        // Add the unconfirmed transaction to the memory pool, and propagate the "UnconfirmedTransaction"
+        // to the connected validators once the BFT worker has verified it.
+        // The callback holds only the router: the memory pool that keeps it belongs to this node.
+        let router = self.router().clone();
+        let on_verified = move || {
+            router.propagate_to_validators(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
+            #[cfg(feature = "metrics")]
+            snarkos_node_metrics::increment_counter_1(
+                snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
+                "site",
+                "validator",
+            );
+        };
+        if let Err(error) = self.consensus.add_unconfirmed_transaction(transaction, on_verified).await {
             trace!("[UnconfirmedTransaction] {error}");
-            return true; // Maintain the connection.
         }
-        let message = Message::UnconfirmedTransaction(serialized);
-        // Propagate the "UnconfirmedTransaction" to the connected validators.
-        self.propagate_to_validators(message, &[peer_ip]);
-        #[cfg(feature = "metrics")]
-        snarkos_node_metrics::increment_counter_1(
-            snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-            "site",
-            "validator",
-        );
-        true
+        true // Maintain the connection.
     }
 }

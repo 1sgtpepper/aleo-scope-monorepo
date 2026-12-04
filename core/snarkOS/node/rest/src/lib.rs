@@ -32,6 +32,12 @@ mod routes;
 
 mod version;
 
+use snarkos_node_bft_ledger_service::{
+    DeploymentFreezeCache,
+    DeploymentsFrozen,
+    check_deployment_not_frozen,
+    check_unless_frozen,
+};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_router::{
@@ -56,7 +62,7 @@ use axum::{
         Method,
         Request,
         StatusCode,
-        header::{CONTENT_TYPE, LINK},
+        header::{CONTENT_TYPE, LINK, RETRY_AFTER},
     },
     middleware,
     response::Response,
@@ -189,18 +195,34 @@ impl VerificationLane {
 
     /// Rejects immediately when this lane's queue is already full.
     pub(crate) async fn acquire(&self) -> Result<VerificationSlot, RestError> {
-        let queued = self
-            .queued
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
-        let concurrent = self
-            .concurrent
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
-        Ok(VerificationSlot { _queued: queued, _concurrent: concurrent })
+        self.reserve()?.start().await
+    }
+
+    /// Takes a place in this lane's queue without waiting, or rejects when the queue is already full.
+    pub(crate) fn reserve(&self) -> Result<QueuedVerification, RestError> {
+        let queued = self.queued.clone().try_acquire_owned().map_err(|_| verification_busy())?;
+        Ok(QueuedVerification { queued, concurrent: self.concurrent.clone() })
+    }
+}
+
+/// The error for a verification that finds its lane full.
+fn verification_busy() -> RestError {
+    RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
+        .with_code(codes::VERIFICATION_BUSY)
+}
+
+/// A place in a verification lane's queue, held while a verification waits to start.
+#[derive(Debug)]
+pub(crate) struct QueuedVerification {
+    queued: OwnedSemaphorePermit,
+    concurrent: Arc<Semaphore>,
+}
+
+impl QueuedVerification {
+    /// Waits for a concurrent slot in the lane, keeping the place in its queue.
+    pub(crate) async fn start(self) -> Result<VerificationSlot, RestError> {
+        let concurrent = self.concurrent.acquire_owned().await.map_err(|_| verification_busy())?;
+        Ok(VerificationSlot { _queued: self.queued, _concurrent: concurrent })
     }
 }
 
@@ -257,6 +279,8 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     programs_summary: Arc<ProgramsSummaryCache>,
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
     history_compat: Option<Arc<HistoryCompat>>,
+    /// The deployment freeze policy, read at most once per block.
+    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
 }
 
 impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
@@ -272,6 +296,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
         cdn_sync: Option<Arc<CdnBlockSync>>,
         block_sync: Arc<BlockSync<N>>,
         rest_verification_limits: RestVerificationLimits,
+        deployment_freeze: Arc<DeploymentFreezeCache<N>>,
     ) -> Result<Self> {
         let rest_verification_limits = RestVerificationLimits::new::<N, C>(
             rest_verification_limits.num_verifying_deploys,
@@ -296,6 +321,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
+            deployment_freeze,
         };
         // Spawn the server.
         server.spawn_server(rest_ip, rest_rps).await?;
@@ -327,8 +353,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .allow_origin(Any)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([CONTENT_TYPE])
-            // Let browser clients read the v1 deprecation notice.
-            .expose_headers([DEPRECATION, LINK]);
+            // Let browser clients read the v1 deprecation notice, how a broadcast transaction was admitted, and when
+            // to retry.
+            .expose_headers([DEPRECATION, LINK, RETRY_AFTER, routes::ADMISSION]);
 
         // Prepare the rate limiting setup.
         let governor_config = GovernorConfigBuilder::default()
@@ -460,7 +487,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Register the view-at-latest-height endpoint (always available, no history required).
         let routes = routes.route("/program/{id}/view/{function}", post(Self::evaluate_view_latest));
 
-        // JSON files written by `snarkos start --history-json`.
+        // The legacy credits JSON route.
         let routes = routes.route("/block/{height}/history/{mapping}", get(Self::get_block_history));
 
         // In history compatibility mode, serve the routes of the removed `history` feature from the
@@ -472,7 +499,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 .route("/program/{id}/view/{function}/{height}", post(Self::evaluate_view_at_height_compat))
                 .route("/staking/rewards/{address}/{height}", get(Self::get_staking_reward_compat))
         } else {
+            // Local program history routes share paths with the upstream compatibility routes.
             routes
+                .route("/program/{id}/history/ranges", get(Self::get_program_history_ranges))
+                .route("/program/{id}/mapping/{name}/{key}/history/{height}", get(Self::get_program_history))
+                .route("/program/{id}/mapping/{name}/history/{height}", get(Self::get_program_history_batch))
+                .route("/program/{id}/mapping/{name}/history/{height}/all", get(Self::get_program_history_page))
         };
 
         let trace_layer = TraceLayer::new_for_http()
@@ -827,15 +859,22 @@ mod route_tests {
     use super::*;
     use snarkos_node_bft_ledger_service::MockLedgerService;
     use snarkos_node_network::ConnectionMode;
-    use snarkos_node_router::test_helpers::{TestRouter, client, sample_genesis_block};
+    use snarkos_node_router::{
+        Outbound,
+        test_helpers::{TestRouter, client, sample_genesis_block},
+    };
     use snarkvm::{
         ledger::{
-            block::{Header, Transactions},
+            block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{MainnetV0, PrivateKey, Program, Transaction},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
+        synthesizer::{
+            process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
+            program::FinalizeStoreTrait,
+        },
         utilities::TestRng,
     };
 
@@ -894,6 +933,7 @@ mod route_tests {
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
+            deployment_freeze: Default::default(),
         }
     }
 
@@ -910,14 +950,87 @@ mod route_tests {
     /// hand does not carry, so this attaches one; without it every request fails the rate limiter's
     /// key extractor rather than reaching a handler.
     async fn request(rest: &CurrentRest, method: Method, uri: &str) -> (StatusCode, String) {
-        let mut request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        send_request(rest.build_routes(TEST_RPS), request).await
+    }
+
+    /// Issues a POST request with a JSON body against the routes, as [`request`] does.
+    async fn post_json<T: serde::Serialize>(rest: &CurrentRest, uri: &str, body: &T) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        send_request(rest.build_routes(TEST_RPS), request).await
+    }
+
+    /// Sends the request through the router, with the `ConnectInfo` that the governor layer needs,
+    /// and returns the status and the body.
+    async fn send_request(router: axum::Router, mut request: Request<Body>) -> (StatusCode, String) {
         request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
 
-        let response = rest.build_routes(TEST_RPS).oneshot(request).await.unwrap();
+        let response = router.oneshot(request).await.unwrap();
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    #[tokio::test]
+    async fn transaction_broadcast_refuses_deployments_while_frozen() {
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
+
+        // During a freeze, a deployment is refused at once, before the route waits for its global state root,
+        // with the end height and its own code.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::DEPLOYMENTS_FROZEN), "{body}");
+        assert!(body.contains("30"), "{body}");
+
+        // After a thaw or expiry, the freeze no longer refuses it. This ledger doesn't know the sample's global
+        // state root, so the route then refuses it as invalid, after waiting for that root.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), None);
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_ranges_are_visible() {
+        let rest = sample_rest().await;
+        let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "[]");
+    }
+
+    #[tokio::test]
+    async fn program_routes_serve_the_built_in_freeze_program() {
+        let rest = sample_rest().await;
+        let id = PROTOCOL_CONTROLS_PROGRAM_ID;
+
+        // The program is built in and never deployed, so the routes serve the VM's copy at edition 0.
+        let (status, body) = get(&rest, &format!("/program/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("submit_votes"), "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}?metadata=true")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""edition":0"#) && body.contains(r#""transaction_id":null"#), "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}/latest_edition")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "0"));
+        let (status, body) = get(&rest, &format!("/program/{id}/0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}/amendment_count")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // It has no other edition, and other programs that are not deployed are still not found.
+        let (status, body) = get(&rest, &format!("/program/{id}/1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = get(&rest, "/program/not_deployed.aleo").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[tokio::test]
@@ -1200,14 +1313,7 @@ mod route_tests {
     /// Sends a request through an already-built router, so that state held by its layers -- the
     /// rate limiter in particular -- persists across calls.
     async fn send(router: &axum::Router, uri: &str) -> (StatusCode, String) {
-        let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
-        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
-
-        let response = router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-
-        (status, String::from_utf8_lossy(&body).to_string())
+        send_request(router.clone(), Request::builder().uri(uri).body(Body::empty()).unwrap()).await
     }
 
     #[tokio::test]
@@ -1608,6 +1714,596 @@ mod route_tests {
 
         // The waiter returns the height-1 body instead of rebuilding.
         assert_eq!(body.unwrap(), built);
+    }
+
+    /// Posts `body` to `transaction/broadcast` on v2, with the given query string.
+    async fn broadcast(rest: &CurrentRest, query: &str, body: String) -> (StatusCode, http::HeaderMap, String) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v2/mainnet/transaction/broadcast{query}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
+
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// Returns the `code` of a v2 error body.
+    fn error_code(body: &str) -> Option<String> {
+        serde_json::from_str::<SerializedRestError>(body).ok()?.code
+    }
+
+    /// Returns a transaction that is not in the genesis ledger and whose proof cannot verify: the transitions
+    /// of two genesis transactions under one proof.
+    fn sample_unverifiable_transaction() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
+            Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+            _ => None,
+        });
+        let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
+        let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
+        let execution =
+            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
+    /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
+    fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let execution = genesis
+            .transactions()
+            .iter()
+            .find_map(|confirmed| match confirmed.transaction() {
+                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        let execution =
+            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+
+        // `check_transaction=false` is ignored, so it gets the same answer.
+        for query in ["", "?check_transaction=true", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger", "{query}");
+            let id: <CurrentNetwork as Network>::TransactionID = serde_json::from_str(&body).unwrap();
+            assert_eq!(id, transaction.id(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_invalid_transaction_is_unprocessable_even_without_check_transaction() {
+        let rest = sample_rest().await;
+        let transaction = sample_unverifiable_transaction();
+
+        for query in ["", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{query}: {body}");
+            // Verification rejected it; it was not merely a body that failed to deserialize.
+            let message = serde_json::from_str::<SerializedRestError>(&body).unwrap().message;
+            assert_eq!(message, "Invalid transaction", "{query}: {body}");
+            assert!(headers.get(routes::ADMISSION).is_none(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_waits_for_an_unknown_state_root_then_rejects_the_transaction() {
+        let rest = sample_rest().await;
+        let transaction = sample_transaction_with_unknown_state_root();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_takes_a_place_in_the_verification_queue_before_it_waits_for_a_state_root() {
+        let rest = sample_rest().await;
+        let transaction = sample_transaction_with_unknown_state_root();
+
+        // Fill the queue of the execution lane.
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let _held: Vec<_> =
+            (0..queued).map(|_| rest.verification_slots.executions.queued.try_acquire().unwrap()).collect();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited before it was rejected");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::VERIFICATION_BUSY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_that_a_block_takes_while_it_waits_is_answered_from_the_ledger() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        // A transfer that leaves its payer less than its fee, so that its fee check fails once a block takes it.
+        let transaction = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+                };
+                let fee = *transfer(1).fee_amount().unwrap();
+                transfer(balance - fee - fee / 2)
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+
+        // Hold the only concurrent slot, so the broadcast waits for it in the queue.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let pending = tokio::spawn({
+            let (rest, body) = (rest.clone(), serde_json::to_string(&transaction).unwrap());
+            async move { broadcast(&rest, "", body).await }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while rest.verification_slots.executions.queued.available_permits() != queued - 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the broadcast never queued");
+
+        // A block takes the transaction, then the check runs.
+        advance(&ledger, &private_key, vec![transaction.clone()]).await;
+        drop(held);
+        let (status, headers, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
+        let rest = sample_rest().await;
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let wait_for_queued = |permits: usize| {
+            let rest = rest.clone();
+            tokio::time::timeout(Duration::from_secs(120), async move {
+                while rest.verification_slots.executions.queued.available_permits() != permits {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        // Hold the only concurrent permit, so the broadcast queues for it.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let body = serde_json::to_string(&sample_unverifiable_transaction()).unwrap();
+        let client = tokio::spawn({
+            let rest = rest.clone();
+            async move { broadcast(&rest, "", body).await }
+        });
+        wait_for_queued(queued - 2).await.expect("the broadcast never queued to verify");
+
+        // The client disconnects, but the broadcast stays queued.
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), queued - 2);
+
+        // It verifies, and then gives its permit back.
+        drop(held);
+        wait_for_queued(queued).await.expect("the broadcast did not finish after its client disconnected");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_is_admitted_on_its_fee() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let transaction = tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let inputs = [
+                Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let valid = ledger
+                .vm()
+                .execute(&private_key, ("credits.aleo", "transfer_public"), inputs.into_iter(), None, 0, None, rng)
+                .unwrap();
+            // The proof of a genesis execution: the fee stays valid, and the execution proof cannot verify.
+            let proof = ledger
+                .get_block(0)
+                .unwrap()
+                .transactions()
+                .iter()
+                .find_map(|confirmed| {
+                    confirmed.transaction().execution().and_then(|execution| execution.proof().cloned())
+                })
+                .unwrap();
+            let execution = valid.execution().unwrap();
+            let execution =
+                Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(proof)).unwrap();
+            let transaction = Transaction::from_execution(execution, valid.fee_transition()).unwrap();
+            assert!(ledger.check_transaction_basic(&transaction, None, rng).is_err());
+            transaction
+        })
+        .await
+        .expect("the transaction task panicked");
+
+        // The fee check passes, and the test client has no peer to relay to.
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::NO_PEERS), "{body}");
+    }
+
+    #[tokio::test]
+    async fn broadcasting_a_malformed_body_is_a_bad_request_with_a_code() {
+        let rest = sample_rest().await;
+        let (status, _, body) = broadcast(&rest, "", "{ not json".to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::MALFORMED_BODY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_client_with_no_peers_reaches_none() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            transaction_id: transaction.id(),
+            transaction: Data::Object(transaction),
+        });
+        assert!(rest.routing.propagate_submission(message).is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_clients_can_read_retry_after() {
+        let rest = sample_rest().await;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/v2/mainnet/block/height/latest")
+            .header("origin", "https://wallet.example")
+            .body(Body::empty())
+            .unwrap();
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let exposed = response.headers().get("access-control-expose-headers").unwrap().to_str().unwrap().to_lowercase();
+        assert!(exposed.split(',').any(|header| header.trim() == "retry-after"), "{exposed}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_succeeds_once_one_write_succeeds() {
+        use tokio::sync::oneshot;
+        let timeout = Duration::from_millis(200);
+
+        assert!(!routes::any_write_succeeds(vec![], timeout).await);
+
+        // A failed write and a dropped one.
+        let (failed, failed_rx) = oneshot::channel();
+        let (dropped, dropped_rx) = oneshot::channel::<std::io::Result<()>>();
+        failed.send(Err(std::io::Error::other("the peer disconnected"))).unwrap();
+        drop(dropped);
+        assert!(!routes::any_write_succeeds(vec![failed_rx, dropped_rx], timeout).await);
+
+        // A write that never finishes, and one that succeeds.
+        let (_pending, pending_rx) = oneshot::channel();
+        let (written, written_rx) = oneshot::channel();
+        written.send(Ok(())).unwrap();
+        assert!(routes::any_write_succeeds(vec![pending_rx, written_rx], timeout).await);
+
+        // A write that never finishes.
+        let (_pending, pending_rx) = oneshot::channel();
+        assert!(!routes::any_write_succeeds(vec![pending_rx], timeout).await);
+    }
+
+    #[tokio::test]
+    async fn program_history_batch_accepts_composite_keys() {
+        let rest = sample_rest().await;
+        let (status, body) = get(
+            &rest,
+            "/program/credits.aleo/mapping/bonded/history/0?keys=%5B1u8%2C%202u8%5D&keys=%7Bfirst%3A%201u8%2C%20second%3A%202u8%7D",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_requires_history() {
+        let rest = sample_rest().await;
+        let (status, body) = get(&rest, "/program/credits.aleo/mapping/bonded/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_rejects_invalid_queries() {
+        let rest = sample_rest().await;
+        for query in [
+            "limit=0",
+            "limit=1025",
+            "limit=abc",
+            "limit=-1",
+            "limit=99999999999999999999999999",
+            "limit=%2B5",
+            "limit=1&limit=2",
+            "after=not_a_plaintext",
+            "after=1u8&after=2u8",
+        ] {
+            let (status, body) =
+                get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0/all?{query}")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn program_history_page_serves_every_entry() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("committee").unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        let mut expected: Vec<_> = store
+            .get_mapping_confirmed(program_id, mapping)
+            .unwrap()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        expected.sort();
+        assert!(expected.len() > 1);
+
+        let pages = read_history_pages(&rest, "credits.aleo", "committee", 0).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
+        found.sort();
+        assert_eq!(found, expected);
+
+        let (status, body) = get(&rest, "/program/credits.aleo/mapping/missing/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No mapping"), "{body}");
+    }
+
+    /// Reads a mapping at a height one key for each page, and returns the entries of each page.
+    /// Every page but the last names a key to resume after.
+    async fn read_history_pages(
+        rest: &CurrentRest,
+        program: &str,
+        mapping: &str,
+        height: u32,
+    ) -> Vec<Vec<(String, String)>> {
+        let mut pages = Vec::new();
+        let mut query = String::from("limit=1");
+        loop {
+            let (status, body) =
+                get(rest, &format!("/program/{program}/mapping/{mapping}/history/{height}/all?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let entry = |entry: &serde_json::Value| {
+                (entry["key"].as_str().unwrap().to_string(), entry["value"].as_str().unwrap().to_string())
+            };
+            pages.push(page["entries"].as_array().unwrap().iter().map(entry).collect());
+            match page["next"].as_str() {
+                // The key of a struct or an array holds spaces, line breaks, braces and commas.
+                Some(next) => {
+                    let after: String = next.bytes().map(|byte| format!("%{byte:02X}")).collect();
+                    query = format!("limit=1&after={after}");
+                }
+                None => return pages,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn program_history_page_serves_the_state_at_each_height() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("hello.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("records").unwrap();
+        let key = |key: &str| Plaintext::<CurrentNetwork>::from_str(key).unwrap();
+        let value = |value: &str| Value::<CurrentNetwork>::from_str(value).unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        // Block 1 creates the mapping with three keys.
+        store.start_atomic();
+        store.initialize_mapping(program_id, mapping).unwrap();
+        store.insert_key_value(program_id, mapping, key("0u8"), value("10u64")).unwrap();
+        store.insert_key_value(program_id, mapping, key("1u8"), value("11u64")).unwrap();
+        store.insert_key_value(program_id, mapping, key("3u8"), value("13u64")).unwrap();
+        store.record_program_history(1).unwrap();
+        store.finish_atomic().unwrap();
+
+        // Block 2 updates one key, removes one key and inserts a key between two stored keys.
+        store.start_atomic();
+        store.update_key_value(program_id, mapping, key("0u8"), value("20u64")).unwrap();
+        store.remove_key_value(program_id, mapping, &key("1u8")).unwrap();
+        store.insert_key_value(program_id, mapping, key("2u8"), value("22u64")).unwrap();
+        store.record_program_history(2).unwrap();
+        store.finish_atomic().unwrap();
+
+        let entry = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+        // The page for `2u8` is empty at block 1, because block 2 inserts that key. The read continues after it.
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 1).await, vec![
+            entry("0u8", "10u64"),
+            entry("1u8", "11u64"),
+            vec![],
+            entry("3u8", "13u64"),
+        ]);
+        // The page for `1u8` is empty at block 2, because block 2 removes that key.
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 2).await, vec![
+            entry("0u8", "20u64"),
+            vec![],
+            entry("2u8", "22u64"),
+            entry("3u8", "13u64"),
+        ]);
+
+        // The history of the program starts at block 1.
+        let (status, body) = get(&rest, "/program/hello.aleo/mapping/records/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_resumes_after_struct_and_array_keys() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("hello.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("records").unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        let keys = ["{ owner: 1u8, id: 2field }", "{ owner: 1u8, id: 3field }", "[1u8, 2u8]", "[3u8, 4u8]", "5u8"];
+        let mut expected = Vec::with_capacity(keys.len());
+        store.start_atomic();
+        store.initialize_mapping(program_id, mapping).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let key = Plaintext::<CurrentNetwork>::from_str(key).unwrap();
+            let value = Value::<CurrentNetwork>::from_str(&format!("{index}u64")).unwrap();
+            expected.push((key.to_string(), value.to_string()));
+            store.insert_key_value(program_id, mapping, key, value).unwrap();
+        }
+        store.record_program_history(1).unwrap();
+        store.finish_atomic().unwrap();
+        expected.sort();
+        // The display of a struct key spans more than one line.
+        assert!(expected.iter().any(|(key, _)| key.contains('\n')));
+
+        let pages = read_history_pages(&rest, "hello.aleo", "records", 1).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
+        found.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[tokio::test]
+    async fn program_history_batch_validates_each_query_key() {
+        let rest = sample_rest().await;
+        for (query, expected) in [
+            ("", "No keys provided"),
+            ("?keys=", "Invalid key at index 0"),
+            ("?keys=1u8&keys=2u8%5D", "Invalid key at index 1: 2u8]"),
+        ] {
+            let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0{query}")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains(expected), "{body}");
+        }
+        let query = std::iter::repeat_n("keys=1u8", 129).collect::<Vec<_>>().join("&");
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("Too many keys provided"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_routes_serve_recorded_values() {
+        use snarkvm::prelude::{Address, Identifier, Plaintext, ProgramID, Value};
+        type Recorded = Vec<Option<Value<CurrentNetwork>>>;
+
+        /// Selects the recorded programs and prepares the baseline at the ledger tip.
+        async fn record(
+            ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+            programs: Vec<ProgramID<CurrentNetwork>>,
+        ) {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = ledger.vm().finalize_store();
+                store.configure_history(programs, false).unwrap();
+                store.prepare_history_baseline(ledger.latest_height()).unwrap();
+            })
+            .await
+            .expect("the ledger task panicked");
+        }
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("bonded").unwrap();
+        let key = Plaintext::<CurrentNetwork>::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap();
+        // The latest value of the key, which is its value at the latest height.
+        let latest = |recorded: &mut Recorded| {
+            recorded.push(ledger.vm().finalize_store().get_value_confirmed(credits, mapping, &key).unwrap());
+        };
+
+        // Record blocks 0 and 1, skip block 2, then record blocks 3 and 4.
+        let mut recorded = Recorded::new();
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        record(&ledger, vec![]).await;
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        assert!(recorded.iter().all(Option::is_some), "the genesis committee member is bonded");
+        assert_ne!(recorded[0], recorded[1], "a block reward changes the bonded amount");
+
+        let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "[[0,1],[3,4]]");
+
+        for height in [0, 1, 3, 4] {
+            let (status, body) =
+                get(&rest, &format!("/program/credits.aleo/mapping/bonded/{key}/history/{height}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::to_string(&recorded[height]).unwrap(), "block {height}");
+        }
+
+        // A covered height answers `null` for a key that the mapping does not hold.
+        let absent = Address::<CurrentNetwork>::try_from(&PrivateKey::new(&mut TestRng::default()).unwrap()).unwrap();
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/{absent}/history/1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "null");
+
+        // The batch route keeps the order and the spelling of the requested keys.
+        let (status, body) =
+            get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/1?keys={absent}&keys={key}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = serde_json::json!([
+            { "key": absent.to_string(), "value": null },
+            { "key": key.to_string(), "value": recorded[1] },
+        ]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected);
+
+        // Block 2 was not recorded.
+        for uri in [
+            format!("/program/credits.aleo/mapping/bonded/{key}/history/2"),
+            format!("/program/credits.aleo/mapping/bonded/history/2?keys={key}"),
+        ] {
+            let (status, body) = get(&rest, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body.contains("No program history"), "{body}");
+        }
+
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/absent/{key}/history/1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No mapping"), "{body}");
     }
 
     /// The routes of the removed `history` feature, in history compatibility mode.

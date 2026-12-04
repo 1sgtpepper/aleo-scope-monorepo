@@ -31,7 +31,7 @@ workspace = true
 
 [dependencies.axum-extra]
 workspace = true
-features = [ "erased-json", "typed-header" ]
+features = [ "erased-json", "query", "typed-header" ]
 
 [dependencies.http]
 workspace = true
@@ -73,6 +73,9 @@ workspace = true
 workspace = true
 
 [dependencies.snarkos-node-network]
+workspace = true
+
+[dependencies.snarkos-node-bft-ledger-service]
 workspace = true
 
 [dependencies.snarkos-node-router]
