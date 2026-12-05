@@ -30,6 +30,7 @@ use crate::{
         UnconfirmedTransaction,
     },
 };
+use snarkos_node_bft_ledger_service::is_deployment;
 use snarkos_node_tcp::protocols::Reading;
 use snarkvm::{
     ledger::narwhal::Data,
@@ -321,7 +322,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                 }
                 // During a deployment freeze, drop a deployment before deserializing it. It is not recorded
                 // as seen, so the same peer can send it again after the freeze.
-                if message.is_deployment() && self.turns_away_deployments() {
+                if is_deployment(&message.transaction) && self.turns_away_deployments() {
                     #[cfg(feature = "metrics")]
                     metrics::increment_counter_1(
                         metrics::router::UNCONFIRMED_TRANSACTIONS_INBOUND,
@@ -409,7 +410,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
     /// Handles a `Ping` message.
     fn ping(&self, peer_ip: SocketAddr, message: Ping<N>) -> bool;
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Handles a `Pong` message.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool;
 
     /// Handles a `PuzzleRequest` message.
