@@ -9,8 +9,8 @@ Current in-scope assets represented here:
 
 ## Blockchain / DLT
 
-- snarkVM: `core/snarkVM` at upstream `staging` commit `e149f2cb53aa0558065ca65ad608a81e15f3aa6b`
-- snarkOS: `core/snarkOS` at upstream `staging` commit `43f9744a49c470c6e3327a69f7145d09999f16af`
+- snarkVM: `core/snarkVM` at upstream `staging` commit `12087f426c1598e5838c4674965fd7bda847e6a9`
+- snarkOS: `core/snarkOS` at upstream `staging` commit `ea08c37ec36ae93a83ec57b3dfed8b7c11ad6fc1`
 
 ## Notes
 
